@@ -1,17 +1,57 @@
-// Guestbook for Vercel. Saves notes in an Upstash Redis database.
-const URL_ = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-const TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+// Guestbook for Vercel. Saves notes in an Redis database (REDIS_URL).
+import { connect } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 
-async function redis(...cmd) {
-  const r = await fetch(URL_, { method: 'POST', headers: { Authorization: `Bearer ${TOKEN}` }, body: JSON.stringify(cmd) });
-  const d = await r.json();
-  if (!r.ok || d.error) throw new Error(d.error || 'Database error');
-  return d.result;
+const DB = process.env.REDIS_URL;
+
+// Sends one command to Redis (no extra packages needed)
+function redis(...cmd) {
+  const u = new URL(DB);
+  const enc = (a) => `*${a.length}\r\n` + a.map((x) => `$${Buffer.byteLength(String(x))}\r\n${x}\r\n`).join('');
+  const cmds = u.password ? [['AUTH', decodeURIComponent(u.username || 'default'), decodeURIComponent(u.password)], cmd] : [cmd];
+  return new Promise((resolve, reject) => {
+    const opts = { host: u.hostname, port: Number(u.port) || 6379, servername: u.hostname };
+    const sock = u.protocol === 'rediss:' ? tlsConnect(opts) : connect(opts);
+    let buf = Buffer.alloc(0);
+    const done = (err, val) => { sock.destroy(); err ? reject(err) : resolve(val); };
+    sock.setTimeout(5000, () => done(new Error('Redis timeout')));
+    sock.on('error', done);
+    sock.on('close', () => reject(new Error('Redis closed')));
+    sock.write(cmds.map(enc).join(''));
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      let i = 0;
+      const read = () => {
+        const end = buf.indexOf('\r\n', i);
+        if (end < 0) throw 'more';
+        const type = String.fromCharCode(buf[i]);
+        const line = buf.toString('utf8', i + 1, end);
+        i = end + 2;
+        if (type === '+') return line;
+        if (type === ':') return Number(line);
+        if (type === '-') return new Error(line);
+        const n = Number(line);
+        if (n < 0) return null;
+        if (type === '*') return Array.from({ length: n }, read);
+        if (buf.length < i + n + 2) throw 'more';
+        const v = buf.toString('utf8', i, i + n);
+        i += n + 2;
+        return v;
+      };
+      try {
+        const out = cmds.map(read);
+        const bad = out.find((x) => x instanceof Error);
+        done(bad, out[out.length - 1]);
+      } catch (e) {
+        if (e !== 'more') done(e);
+      }
+    });
+  });
 }
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (!URL_ || !TOKEN) return res.status(500).json({ error: 'database_not_connected' });
+  if (!DB) return res.status(500).json({ error: 'database_not_connected' });
   try {
     if (req.method === 'GET') {
       const rows = await redis('LRANGE', 'guestbook', 0, 499);
