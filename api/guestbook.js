@@ -55,7 +55,11 @@ export default async function handler(req, res) {
   try {
     if (req.method === 'GET') {
       const rows = await redis('LRANGE', 'guestbook', 0, 499);
-      return res.status(200).json({ entries: rows.map((x) => JSON.parse(x)) });
+      return res.status(200).json({ entries: rows.map((x) => {
+        const n = JSON.parse(x);
+        // the page needs an id on every note
+        return { ...n, id: n.id || Date.parse(n.created_at).toString(16).slice(-8) };
+      }) });
     }
     if (req.method !== 'POST') return res.status(405).json({ error: 'method' });
 
@@ -79,7 +83,7 @@ export default async function handler(req, res) {
     const fresh = await redis('SET', `gb:dup:${ip}:${message.toLowerCase()}`, 1, 'NX', 'EX', 3600);
     if (!fresh) return res.status(409).json({ error: 'duplicate' });
 
-    const entry = { name, message, website, created_at: new Date().toISOString() };
+    const entry = { id: Math.random().toString(16).slice(2, 10), name, message, website, created_at: new Date().toISOString() };
     await redis('LPUSH', 'guestbook', JSON.stringify(entry));
     return res.status(200).json({ entry });
   } catch (e) {
